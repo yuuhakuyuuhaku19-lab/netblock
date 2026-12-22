@@ -1,0 +1,187 @@
+name: build-apk
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate project
+        run: |
+          mkdir -p app/src/main/java/com/example/netblock
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.example.netblock'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.netblock'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+              <application android:label="NetBlock" android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".BlockService" android:exported="false"
+                      android:permission="android.permission.BIND_VPN_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.net.VpnService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/netblock/MainActivity.java <<'EOF'
+          package com.example.netblock;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.ResolveInfo;
+          import android.net.VpnService;
+          import android.os.Bundle;
+          import android.widget.*;
+          import java.util.ArrayList;
+
+          public class MainActivity extends Activity {
+              private final ArrayList<String> packages = new ArrayList<>();
+              private Spinner spinner;
+              private TextView status;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  ArrayList<String> names = new ArrayList<>();
+                  Intent query = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  for (ResolveInfo r : getPackageManager().queryIntentActivities(query, 0)) {
+                      packages.add(r.activityInfo.packageName);
+                      names.add(r.loadLabel(getPackageManager()).toString());
+                  }
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(48, 48, 48, 48);
+
+                  spinner = new Spinner(this);
+                  spinner.setAdapter(new ArrayAdapter<>(this,
+                          android.R.layout.simple_spinner_dropdown_item, names));
+                  Button start = new Button(this);
+                  start.setText("遮断する");
+                  Button stop = new Button(this);
+                  stop.setText("復旧する");
+                  status = new TextView(this);
+
+                  start.setOnClickListener(v -> {
+                      Intent permission = VpnService.prepare(this);
+                      if (permission != null) startActivityForResult(permission, 1);
+                      else block();
+                  });
+                  stop.setOnClickListener(v -> {
+                      startService(new Intent(this, BlockService.class).setAction("stop"));
+                      status.setText("復旧しました");
+                  });
+
+                  root.addView(spinner);
+                  root.addView(start);
+                  root.addView(stop);
+                  root.addView(status);
+                  setContentView(root);
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  if (request == 1 && result == RESULT_OK) block();
+              }
+
+              private void block() {
+                  int i = spinner.getSelectedItemPosition();
+                  if (i < 0) return;
+                  startService(new Intent(this, BlockService.class)
+                          .putExtra("package", packages.get(i)));
+                  status.setText("遮断中: " + spinner.getSelectedItem());
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/netblock/BlockService.java <<'EOF'
+          package com.example.netblock;
+
+          import android.content.Intent;
+          import android.net.VpnService;
+          import android.os.ParcelFileDescriptor;
+
+          public class BlockService extends VpnService {
+              private ParcelFileDescriptor tunnel;
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  close();
+                  if (intent == null || "stop".equals(intent.getAction())) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  try {
+                      // 対象アプリの通信をVPNに引き込み、どこにも転送しない
+                      tunnel = new Builder()
+                              .setSession("NetBlock")
+                              .addAddress("10.0.0.2", 32)
+                              .addAddress("fd00::2", 128)
+                              .addRoute("0.0.0.0", 0)
+                              .addRoute("::", 0)
+                              .addAllowedApplication(intent.getStringExtra("package"))
+                              .establish();
+                  } catch (Exception e) {
+                      stopSelf();
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              private void close() {
+                  try {
+                      if (tunnel != null) tunnel.close();
+                  } catch (Exception ignored) {
+                  }
+                  tunnel = null;
+              }
+
+              @Override
+              public void onDestroy() {
+                  close();
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netblock-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
